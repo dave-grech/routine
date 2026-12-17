@@ -1,0 +1,20 @@
+name = "routine-sync"
+main = "src/index.js"
+compatibility_date = "2026-11-20"
+workers_dev = true
+preview_urls = false
+
+# One Durable Object (SQLite storage, free plan) holds the family's shared log.
+[[durable_objects.bindings]]
+name = "FAMILY"
+class_name = "Family"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Family"]
+
+[vars]
+ALLOWED_ORIGINS = "https://dave-grech.github.io,http://localhost:4390"
+
+[observability]
+enabled = true

@@ -1,0 +1,14 @@
+{
+  "name": "routine-sync",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8799",
+    "deploy": "wrangler deploy",
+    "test": "node test/sync.test.mjs",
+    "invite": "node scripts/invite.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.168.0"
+  }
+}

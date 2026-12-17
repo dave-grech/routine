@@ -34,28 +34,56 @@
     const bin = atob(s);
     return new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0)));
   }
-  function readJoin() {
-    const m = /(?:^#|&)join=([\w-]+)/.exec(location.hash);
+  // The only servers this app talks to. A join link naming any other server is ignored.
+  const WORKERS = ['https://routine-sync.cool-sun-2aed.workers.dev'];
+  const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+  const allowedWorker = u => WORKERS.includes(u) || (LOCAL && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(u));
+  function parseJoin(text) {
+    const m = /(?:^|[#&?])join=([\w-]+)/.exec(String(text || ''));
     if (!m) return null;
     try {
       const o = JSON.parse(b64urlDecode(m[1]));
-      if (typeof o.u === 'string' && typeof o.k === 'string' && /^https?:\/\//.test(o.u)) return { u: o.u.replace(/\/+$/, ''), k: o.k };
+      const u = typeof o.u === 'string' ? o.u.replace(/\/+$/, '') : '';
+      if (typeof o.k === 'string' && o.k && allowedWorker(u)) return { u, k: o.k, token: m[1] };
     } catch {}
     return null;
   }
+  const readJoin = () => parseJoin(location.hash);
 
-  // The join link stays in the address bar on purpose: an iPhone Home Screen app gets its own
-  // storage, and the link is how it signs in after "Add to Home Screen".
-  let auth = readJoin();
-  if (auth) {
+  // Save a login. Same server, new key: keep the log and anything not sent yet, but forget who
+  // this phone was. Another server: start a fresh log, unless entries are still waiting to send.
+  function signIn(link) {
     const prev = load(KEYS.auth, null);
-    if (prev && prev.u !== auth.u) localStorage.removeItem(KEYS.store);
-    saveKey(KEYS.auth, auth);
-  } else {
-    auth = load(KEYS.auth, null);
+    const saved = load(KEYS.store, null);
+    const waiting = saved && saved.outbox && Object.keys(saved.outbox).length;
+    if (prev && prev.u !== link.u && waiting) return false;
+    if (!prev || prev.u !== link.u) localStorage.removeItem(KEYS.store);
+    else if (prev.k !== link.k && saved) {
+      delete saved.me; delete saved.meAt; saved.parents = []; saved.seenSeq = 0;
+      saveKey(KEYS.store, saved);
+    }
+    saveKey(KEYS.auth, { u: link.u, k: link.k, old: prev && prev.u === link.u ? (prev.old || []).filter(k => k !== link.k) : [] });
+    return true;
+  }
+  // The join link stays in the address bar on purpose: an iPhone Home Screen app gets its own
+  // storage, and the link is how it signs in after "Add to Home Screen". A key replaced by a
+  // pasted link is remembered as old, so the icon's saved address cannot bring it back.
+  let auth = load(KEYS.auth, null);
+  {
+    const link = readJoin();
+    if (link && !(auth && auth.u === link.u && (auth.k === link.k || (auth.old || []).includes(link.k)))) {
+      if (signIn(link)) auth = load(KEYS.auth, null);
+    }
   }
 
   const store = Object.assign({ records: {}, seq: 0, outbox: {}, me: null, parents: [], seenSeq: 0 }, load(KEYS.store, {}));
+  // Each record's outbox holds its changes in order: {cid, fields, data?}. data is set when a
+  // change is first sent and never changes after, so a resend is the same change and the server
+  // can recognise it by cid.
+  for (const id of Object.keys(store.outbox)) {
+    const o = store.outbox[id];
+    if (!o || !Array.isArray(o.changes)) store.outbox[id] = { changes: [{ cid: uid(), fields: (o && o.fields) || [] }] };
+  }
   let storageFull = false;
   function persist() { storageFull = !saveKey(KEYS.store, store); }
 
@@ -80,16 +108,26 @@
     return out;
   }
   function get(id) { const r = store.records[id]; return r && !r.deleted ? r : null; }
-  let outboxCounter = 0;
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   function put(rec, fields) {
     store.records[rec.id] = rec;
-    const o = store.outbox[rec.id] || { base: rec.seq || 0, fields: [] };
-    for (const f of fields) if (!o.fields.includes(f)) o.fields.push(f);
-    o.v = Date.now() + '.' + (++outboxCounter);
-    store.outbox[rec.id] = o;
+    const o = store.outbox[rec.id] || (store.outbox[rec.id] = { changes: [] });
+    let c = o.changes[o.changes.length - 1];
+    if (!c || c.data) { c = { cid: uid(), fields: [] }; o.changes.push(c); }
+    for (const f of fields) if (f !== 'id' && f !== 'seq' && !c.fields.includes(f)) c.fields.push(f);
     persist();
     render(true);
     syncSoon();
+  }
+  function pendingFields(id) {
+    const o = store.outbox[id];
+    return o ? [...new Set(o.changes.flatMap(c => c.fields))] : [];
+  }
+  // Their version of a record, with our fields that have not reached the server yet on top.
+  function overlay(theirs, mine, fields) {
+    const merged = Object.assign({}, theirs);
+    for (const f of fields) { if (hasOwn(mine, f)) merged[f] = mine[f]; else delete merged[f]; }
+    return merged;
   }
   function create(type, data, id) {
     const rec = Object.assign({ id: id || uid(), type }, data);
@@ -193,7 +231,16 @@
     if (!prev) create('plan', data, id);
     else if (prev.deleted || prev.wake !== day.wake) update(id, Object.assign({ deleted: false }, data));
   }
-  function tagsFor(key) { const t = get('tag:' + key); return t && Array.isArray(t.tags) ? t.tags : []; }
+  // Day-note tags are one field each (t_sick: true), so two phones toggling different tags merge.
+  const recTags = r => r ? TAGS.map(x => x[0]).filter(k => r['t_' + k]) : [];
+  function tagsFor(key) { return recTags(get('tag:' + key)); }
+  // Step taps only write their own step, so the routine's start is the explicit start or the first step.
+  function routineStart(r) {
+    if (!r) return null;
+    const ts = Object.keys(r).filter(k => /^s\d+$/.test(k) && typeof r[k] === 'number').map(k => r[k]);
+    if (typeof r.start === 'number') ts.push(r.start);
+    return ts.length ? Math.min(...ts) : null;
+  }
   function lastFeed(now) {
     const feeds = all('feed').filter(f => f.start <= now).map(f => ({ at: f.start, what: label(FEEDS, f.kind), by: f.by || f.createdBy }));
     const ws = all('waking').filter(w => Array.isArray(w.helped) && w.helped.some(h => /^breast/.test(h)) && w.start <= now)
@@ -241,21 +288,10 @@
     syncTimer = setTimeout(() => { syncQueued = false; sync(); }, delay);
   }
   function applyRemote(rec) {
-    const o = store.outbox[rec.id];
-    if (o) {
-      // A local change is still waiting: keep our fields on top of their version.
-      const local = store.records[rec.id] || {};
-      const merged = Object.assign({}, rec);
-      for (const f of o.fields) {
-        if (Object.prototype.hasOwnProperty.call(local, f)) merged[f] = local[f];
-        else delete merged[f];
-      }
-      store.records[rec.id] = merged;
-      o.base = rec.seq;
-    } else {
-      store.records[rec.id] = rec;
-    }
+    const pend = pendingFields(rec.id);
+    store.records[rec.id] = pend.length ? overlay(rec, store.records[rec.id] || {}, pend) : rec;
   }
+  const SERVER_KEYS = ['id', 'seq', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'];
   async function sync() {
     if (!auth) return;
     if (syncing) { again = true; return; }
@@ -268,31 +304,46 @@
         store.parents = me.parents;
         store.meAt = Date.now();
       }
-      const ids = Object.keys(store.outbox).slice(0, 400);
-      if (ids.length) {
-        const sent = {};
-        const changes = ids.map(id => {
-          const o = store.outbox[id];
-          sent[id] = o.v;
-          const data = Object.assign({}, store.records[id]);
-          delete data.seq;
-          return { id, base: o.base, fields: o.fields, data };
-        });
-        const r = await api('POST', '/sync', { changes });
-        for (const a of r.applied) {
-          const o = store.outbox[a.id];
-          if (!o) continue;
-          if (o.v === sent[a.id]) delete store.outbox[a.id];
-          else o.base = a.seq; // edited again while sending: the next push builds on our own write
+      const batch = [];
+      outer: for (const id of Object.keys(store.outbox)) {
+        for (const c of store.outbox[id].changes) {
+          if (batch.length >= 400) break outer;
+          if (!c.data) {
+            const r = store.records[id] || {};
+            const data = { id, type: r.type };
+            for (const f of c.fields) if (hasOwn(r, f) && r[f] !== undefined) data[f] = r[f];
+            c.data = data;
+          }
+          batch.push({ id, cid: c.cid, fields: c.fields, data: c.data });
         }
-        for (const x of r.rejected || []) { console.warn('rejected', x); delete store.outbox[x.id]; }
       }
-      let more = true, pages = 0;
+      if (batch.length) {
+        persist(); // the frozen changes are saved before they leave the phone
+        const r = await api('POST', '/sync', { changes: batch });
+        for (const x of r.rejected || []) console.warn('rejected', x);
+        const done = new Set([...r.applied, ...(r.rejected || [])].map(a => a.cid));
+        for (const id of Object.keys(store.outbox)) {
+          const o = store.outbox[id];
+          o.changes = o.changes.filter(c => !done.has(c.cid));
+          if (!o.changes.length) delete store.outbox[id];
+        }
+        persist();
+      }
+      let more = true, pages = 0, reset = false;
+      const seen = new Set();
       while (more && pages++ < 50) {
         const r = await api('GET', '/sync?since=' + store.seq);
-        for (const rec of r.records) applyRemote(rec);
+        if (r.reset) reset = true;
+        for (const rec of r.records) { applyRemote(rec); seen.add(rec.id); }
         store.seq = r.seq;
         more = r.more;
+      }
+      if (reset) {
+        // The server lost its log (it is ahead of us no more): send ours again.
+        for (const id of Object.keys(store.records)) {
+          if (seen.has(id) || store.outbox[id]) continue;
+          store.outbox[id] = { changes: [{ cid: uid(), fields: Object.keys(store.records[id]).filter(k => !SERVER_KEYS.includes(k)) }] };
+        }
       }
       if (!store.seenSeq) store.seenSeq = store.seq;
       lastSynced = Date.now();
@@ -300,7 +351,7 @@
       setSync(Object.keys(store.outbox).length ? 'syncing' : 'ok');
       if (Object.keys(store.outbox).length) again = true;
     } catch (e) {
-      setSync(e && e.status === 401 ? 'auth' : 'offline');
+      setSync(e && e.status === 401 ? 'auth' : e && e.status === 507 ? 'full' : 'offline');
     } finally {
       syncing = false;
       render();
@@ -315,7 +366,7 @@
     const text = {
       idle: '', syncing: 'Saving', ok: 'Up to date',
       offline: pending ? `Offline, ${pending} to send` : 'Offline',
-      auth: 'Signed out',
+      auth: 'Signed out', full: 'Server storage full',
     }[syncState] || '';
     $('#sync-text').textContent = storageFull ? 'Phone storage full' : text;
     el.title = lastSynced ? 'Last synced ' + fmtT(lastSynced) : '';
@@ -326,17 +377,46 @@
   const dock = $('#dock');
   const dockIn = $('#dock-in');
   let pending = false;
+  // A change or focusout fires while the next tap is still going on. Rebuilding the page then
+  // would remove the button being tapped, so wait for that click (or a moment) first.
+  let inBlur = false, afterTap = false, afterTapTimer = null;
+  const markBlur = e => {
+    if (e.type === 'change' && e.target && e.target.type === 'checkbox') return;
+    inBlur = true;
+    setTimeout(() => { inBlur = false; }, 0);
+  };
+  document.addEventListener('change', markBlur, true);
+  document.addEventListener('focusout', markBlur, true);
+  function renderAfterTap() {
+    if (afterTap) return;
+    afterTap = true;
+    const go = () => {
+      if (!afterTap) return;
+      afterTap = false;
+      clearTimeout(afterTapTimer);
+      document.removeEventListener('click', go, true);
+      setTimeout(() => render(), 0);
+    };
+    document.addEventListener('click', go, true);
+    afterTapTimer = setTimeout(go, 700);
+  }
   function busy() {
     const a = document.activeElement;
     return a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT') && a.type !== 'checkbox' && (main.contains(a) || dock.contains(a));
   }
   function render(force) {
+    if (inBlur) { renderAfterTap(); return; }
     if (!force && busy()) { pending = true; return; }
     pending = false;
     const now = Date.now();
     paintSync();
     if (!auth) { renderJoin(); return; }
     const st = stateNow(now);
+    if (ui.panel) {
+      // A follow-up panel left open does not outlive its moment, or cover the night buttons.
+      const isNight = st.mode === 'night' || st.mode === 'night-awake';
+      if (now - (ui.panel.opened || 0) > 15 * MIN || (ui.panel.kind !== 'asleep' && !!ui.panel.night !== isNight)) ui.panel = null;
+    }
     const night = ui.tab === 'today' && (st.mode === 'night' || st.mode === 'night-awake');
     document.body.classList.toggle('night', night);
     const dark = matchMedia('(prefers-color-scheme: dark)').matches;
@@ -363,7 +443,7 @@
   }
   function keepFocus() {
     const a = document.activeElement;
-    const key = a && a.dataset && (a.dataset.focus || null);
+    const key = a && a.type !== 'time' && a.dataset && (a.dataset.focus || null);
     return () => { if (key) { const el = document.querySelector(`[data-focus="${key}"]`); if (el) el.focus({ preventScroll: true }); } };
   }
   function setDock(html) {
@@ -380,13 +460,17 @@
     main.innerHTML = `<section class="hero-msg">
       <h2>Open your invite link</h2>
       <p>This app is private to the two of you. Each of you has your own link that signs this phone in. Open yours on this phone, then use Share, Add to Home Screen.</p>
+      ${pasteLinkHtml()}
     </section>`;
+  }
+  function pasteLinkHtml() {
+    return `<div class="pair" style="margin-top:.75rem"><input type="url" id="new-link" data-focus="new-link" autocomplete="off" placeholder="Or paste your link here" aria-label="Your invite link"><button class="btn small" type="button" data-act="paste-link">Use it</button></div>`;
   }
 
   // ---------- today ----------
   function todayView(st, now) {
     if (!store.me && syncState !== 'ok' && !Object.keys(store.records).length) {
-      return { main: `<section class="hero-msg"><h2>${syncState === 'auth' ? 'This link no longer works' : 'Connecting'}</h2><p>${syncState === 'auth' ? 'Ask for a new invite link.' : syncState === 'offline' ? 'No connection yet. It will catch up when you are online.' : 'Fetching your log.'}</p></section>`, dock: null };
+      return { main: `<section class="hero-msg"><h2>${syncState === 'auth' ? 'This link no longer works' : 'Connecting'}</h2><p>${syncState === 'auth' ? 'Ask for a new invite link, then paste it here.' : syncState === 'offline' ? 'No connection yet. It will catch up when you are online.' : 'Fetching your log.'}</p>${syncState === 'auth' ? pasteLinkHtml() : ''}</section>`, dock: null };
     }
     if (st.mode === 'night' || st.mode === 'night-awake') return nightView(st, now);
     if (st.mode === 'no-day' || !st.day) return noDayView(st, now);
@@ -395,7 +479,7 @@
 
   function notices(now) {
     let h = '';
-    if (syncState === 'auth') h += `<div class="notice"><div><p><strong>This phone is signed out.</strong> Its link was revoked or is wrong. Ask for a new one.</p></div></div>`;
+    if (syncState === 'auth') h += `<div class="notice"><div style="flex:1"><p><strong>This phone is signed out.</strong> Its link was turned off or is wrong. Ask for a new one and paste it here. Anything not sent yet is kept.</p>${pasteLinkHtml()}</div></div>`;
     for (const [a, b] of duplicates()) {
       if (ui.dismissed['dup:' + b.id]) continue;
       const what = b.type === 'waking' ? 'wakings' : 'sleeps';
@@ -434,7 +518,7 @@
       case 'feed': return `Feed ${t}, ${label(FEEDS, r.kind)}`;
       case 'meal': return `${label(MEALS, r.kind)} ${t}`;
       case 'routine': return 'Bedtime routine';
-      case 'tag': return `Day note: ${(r.tags || []).map(x => label(TAGS, x)).join(', ') || 'edited'}`;
+      case 'tag': return `Day note: ${recTags(r).map(x => label(TAGS, x)).join(', ') || r.note || 'edited'}`;
       default: return 'Entry';
     }
   }
@@ -455,13 +539,13 @@
     const s = S();
     const naps = plan.naps;
     const running = st.mode === 'nap' ? st.sleep : null;
-    const runningPlan = running ? naps.find(n => n.id === running.id) : null;
+    const runningPlan = running ? naps.find(n => n.ids && n.ids.includes(running.id)) : null;
 
     // --- now block ---
     let stateLine, big, next = '';
     const doneNaps = naps.filter(n => n.status === 'done');
     if (running && runningPlan) {
-      stateLine = `Nap ${runningPlan.i + 1}, asleep since ${fmtT(running.start)}`;
+      stateLine = `Nap ${runningPlan.i + 1}, ${runningPlan.ids.length > 1 ? 'back asleep' : 'asleep'} since ${fmtT(running.start)}`;
       big = fmtDur(now - running.start);
       if (runningPlan.pastWakeBy) next = `Past ${fmtT(runningPlan.wakeBy)}. If you want to protect bedtime, wake her gently.`;
       else next = `Up around <strong>${fmtT(runningPlan.end)}</strong>${runningPlan.wakeBy && runningPlan.wakeBy - runningPlan.end < 45 * MIN ? `, wake by ${fmtT(runningPlan.wakeBy)}` : ''}`;
@@ -496,7 +580,8 @@
     // --- bedtime routine ---
     const routineId = 'routine:' + day.key;
     const routine = get(routineId);
-    if (routine || now >= plan.bed.routineAt - 45 * MIN) html += routineHtml(routine, plan);
+    const rStart = routineStart(routine);
+    if (rStart || now >= plan.bed.routineAt - 45 * MIN) html += routineHtml(routine, plan);
 
     // --- timeline ---
     const rows = [];
@@ -521,14 +606,16 @@
         continue;
       }
       if (n.actual) {
-        const rec = get(n.id) || {};
-        const ghost = snapNaps[n.i] && Math.abs(snapNaps[n.i].start - n.start) >= 10 * MIN ? ` · <span class="ghost">planned ${fmtT(snapNaps[n.i].start)}</span>` : '';
-        const bits = [];
-        if (n.status === 'running') bits.push('asleep now');
-        else bits.push('until ' + fmtT(n.end));
-        if (rec.fell) bits.push(esc(fellPhrase(rec.fell)));
-        if (rec.by) bits.push(esc(who(rec.by)));
-        rows.push({ at: n.start, t: fmtT(n.start), cls: n.status === 'running' ? 'running' : '', label: `<span class="tick" aria-hidden="true"></span>${name}`, meta: bits.join(' · ') + ghost, end: n.status === 'running' ? fmtDur(now - n.start) : fmtDur(n.end - n.start), edit: n.id });
+        // A nap she was resettled from shows each sleep, the later ones as "Back to sleep".
+        n.parts.forEach((part, k) => {
+          const rec = get(part.id) || {};
+          const run = part.end == null;
+          const ghost = k === 0 && snapNaps[n.i] && Math.abs(snapNaps[n.i].start - n.start) >= 10 * MIN ? ` · <span class="ghost">planned ${fmtT(snapNaps[n.i].start)}</span>` : '';
+          const bits = [run ? 'asleep now' : 'until ' + fmtT(part.end)];
+          if (rec.fell) bits.push(esc(fellPhrase(rec.fell)));
+          if (rec.by) bits.push(esc(who(rec.by)));
+          rows.push({ at: part.start, t: fmtT(part.start), cls: run ? 'running' : '', label: k === 0 ? `<span class="tick" aria-hidden="true"></span>${name}` : 'Back to sleep', meta: bits.join(' · ') + ghost, end: fmtDur((run ? now : part.end) - part.start), edit: part.id });
+        });
       } else {
         const bits = [`window ${fmtT(n.window[0])} to ${fmtT(n.window[1])}`, `about ${fmtDur(n.end - n.start)}`];
         if (n.note === 'earlier') bits.push('a bit earlier, to finish in time');
@@ -538,6 +625,12 @@
         firstPlanned = false;
         rows.push({ at: n.start, t: fmtT(n.start), cls: 'planned', label: name + (n.open && !n.overdue ? '<span class="badge open">window open</span>' : n.overdue ? '<span class="badge">due</span>' : ''), meta });
       }
+    }
+
+    for (const x of plan.extras || []) {
+      rows.push({ at: x.start, t: fmtT(x.start), label: x.kind === 'catnap' ? 'Short doze' : 'Sleep under 3 minutes',
+        meta: x.kind === 'catnap' ? `until ${fmtT(x.end)} · counts toward day sleep, not as the nap` : 'Left out of the plan. Delete it if it was a mis-tap.',
+        end: fmtDur(x.end - x.start), edit: x.id });
     }
 
     // planned feeds and meals not yet matched by a logged one
@@ -552,9 +645,9 @@
     }
 
     // bedtime routine and bed
-    if (routine && routine.start) {
+    if (rStart) {
       const done = routineSteps().filter((_, i) => routine['s' + i]).length;
-      rows.push({ at: routine.start, t: fmtT(routine.start), label: 'Bedtime routine', meta: `${done} of ${routineSteps().length} steps` });
+      rows.push({ at: rStart, t: fmtT(rStart), label: 'Bedtime routine', meta: `${done} of ${routineSteps().length} steps` });
     } else {
       rows.push({ at: plan.bed.routineAt, t: fmtT(plan.bed.routineAt), cls: 'planned', label: 'Bedtime routine', meta: 'Milk feed first, then the rest of the routine. Into the cot awake.' });
     }
@@ -601,7 +694,7 @@
     // --- dock ---
     let dockHtml = panelHtml(now, { day, plan });
     if (!dockHtml) {
-      const near = routine || now >= plan.bed.at - 90 * MIN;
+      const near = rStart || now >= plan.bed.at - 90 * MIN;
       const main = running
         ? `<button class="btn primary main" type="button" data-act="awake">She's awake</button>`
         : `<button class="btn primary main" type="button" data-act="asleep" data-kind="${near ? 'night' : 'nap'}">${near ? 'Asleep for the night' : "She's asleep"}</button>`;
@@ -615,14 +708,14 @@
 
   function routineHtml(routine, plan) {
     const steps = routineSteps();
-    const started = routine && routine.start;
+    const started = routineStart(routine);
     const items = steps.map((s, i) => {
       const t = routine && routine['s' + i];
       return `<li><button type="button" data-act="routine-step" data-i="${i}" aria-pressed="${!!t}"><span class="box" aria-hidden="true"></span><span class="txt">${esc(s)}</span><span class="when">${t ? fmtT(t) : ''}</span></button></li>`;
     }).join('');
     return `<section class="routine" aria-label="Bedtime routine">
-      <div class="section-h" style="margin-top:0"><h2>Bedtime routine</h2>${started ? `<span class="aside">started ${fmtT(routine.start)}</span>` : `<button class="btn small" type="button" data-act="routine-start">Start now</button>`}</div>
-      ${started ? '' : `<p class="prose" style="margin-bottom:.5rem">Planned for ${fmtT(plan.bed.routineAt)}. Same steps every night, about ${S().routineLen} minutes.</p>`}
+      <div class="section-h" style="margin-top:0"><h2>Bedtime routine</h2>${started ? `<span class="aside">started ${fmtT(started)}</span>` : `<button class="btn small" type="button" data-act="routine-start">Start now</button>`}</div>
+      ${started ? '' : `<p class="prose" style="margin-bottom:.5rem">Planned for ${fmtT(plan.bed.routineAt)}. Same steps every night, about ${esc(S().routineLen)} minutes.</p>`}
       <ol>${items}</ol>
     </section>`;
   }
@@ -690,14 +783,16 @@
       const rec = get('tag:' + key) || {};
       return `<div class="panel">
         <div class="ph"><strong>Day note</strong><span>marks this day in Trends</span></div>
-        ${chipsHtml(TAGS, rec.tags || [], 'tag-toggle', `data-key="${esc(key)}"`)}
+        ${chipsHtml(TAGS, recTags(rec), 'tag-toggle', `data-key="${esc(key)}"`)}
         <textarea data-act-change="tag-note" data-key="${esc(key)}" data-focus="tag-note" placeholder="Anything worth remembering">${esc(rec.note || '')}</textarea>
         ${done}</div>`;
     }
     if (p.kind === 'early') {
+      const o = openSleep();
+      const young = o && o.kind === 'night' && now - o.start < 6 * HOUR;
       return `<div class="panel">
-        <div class="ph"><strong>It's before ${fmtT(E.clock(now, S().nightBefore))}</strong></div>
-        <p class="prose">Wakes this early usually count as night. Start the day anyway, or log a night waking?</p>
+        <div class="ph"><strong>${young ? `She went down at ${fmtT(o.start)}` : `It's before ${fmtT(E.clock(now, S().nightBefore))}`}</strong></div>
+        <p class="prose">${young ? 'That was only a few hours ago, so this is probably a night waking.' : 'Wakes this early usually count as night.'} Start the day anyway, or log a night waking?</p>
         <div class="row2"><button class="btn" type="button" data-act="woke">Night waking</button><button class="btn primary" type="button" data-act="up" data-force="1">Start the day</button></div>
         <button class="btn quiet" type="button" data-act="panel-close">Cancel</button></div>`;
     }
@@ -783,8 +878,8 @@
       <h2>${morning ? 'Good morning' : 'Start here'}</h2>
       <p>${morning ? 'When did she wake up for the day?' : 'Log when she woke up this morning to see today\u2019s plan. Or, if she\u2019s already down for the night, start the night.'}</p>
       <div class="pair">
-        <label class="field"><span>Woke up at</span><input type="time" id="wake-at" data-focus="wake-at" value="${hm(now)}"></label>
-        <label class="field"><span>Asleep last night at <span class="hint">(if you know)</span></span><input type="time" id="bed-at" data-focus="bed-at"></label>
+        <label class="field"><span>Woke up at</span><input type="time" id="wake-at" data-focus="wake-at" value="${esc(ui.wakeAt != null ? ui.wakeAt : hm(now))}"></label>
+        <label class="field"><span>Asleep last night at <span class="hint">(if you know)</span></span><input type="time" id="bed-at" data-focus="bed-at" value="${esc(ui.bedAt || '')}"></label>
       </div>
       <button class="btn primary" type="button" data-act="set-wake">Show today's plan</button>
     </section>`;
@@ -812,8 +907,7 @@
     const rows = [...byKey.values()].sort((a, b) => a.start - b.start);
     for (const r of rows) {
       r.tags = tagsFor(E.dayKey(r.start));
-      const routine = get('routine:' + E.dayKey(r.start));
-      r.routine = !!(routine && routine.start);
+      r.routine = !!routineStart(get('routine:' + E.dayKey(r.start)));
       // the day before this night: naps after the morning wake that started that day
       const morning = all('sleep').filter(s => s.kind === 'night' && s.end != null && s.end < r.start && r.start - s.end < 20 * HOUR).sort((a, b) => b.end - a.end)[0];
       r.daySleepMin = morning ? Math.round(all('sleep').filter(s => s.kind !== 'night' && s.start >= morning.end && s.start < r.start && s.end != null).reduce((a, s) => a + (s.end - s.start), 0) / MIN) : null;
@@ -837,7 +931,7 @@
     const dur = v => v == null ? '–' : fmtDur(v * MIN);
     const clockOf = v => { if (v == null) return '–'; const m = Math.round(v) + 12 * 60; return fmtT(new Date(2026, 0, 1, Math.floor(m / 60) % 24, m % 60).getTime()); };
     const words = (a, b, more, less, eps) => a == null || b == null ? '' : Math.abs(a - b) < eps ? 'about the same' : a > b ? more : less;
-    const line = (name, b, r, fmt, w) => `<tr><td>${name}</td>${B ? `<td>${fmt(b)}</td>` : ''}<td class="now-col">${fmt(r)}${B && w ? `<span class="dir">${w}</span>` : ''}</td></tr>`;
+    const line = (name, b, r, fmt, w, fmtB) => `<tr><td>${name}</td>${B ? `<td>${(fmtB || fmt)(b)}</td>` : ''}<td class="now-col">${fmt(r)}${B && w ? `<span class="dir">${w}</span>` : ''}</td></tr>`;
     const of = (x, n) => `${x} of ${n}`;
     let html = `<div class="section-h"><h2>Nights</h2><span class="aside">${rows.length} logged</span></div>
       <table class="compare">
@@ -850,8 +944,8 @@
         ${line('Asleep at', B && B.bedMin, R.bedMin, clockOf, B && words(R.bedMin, B.bedMin, 'later', 'earlier', 10))}
         ${line('Night sleep', B && B.sleepMin, R.sleepMin, dur, B && words(R.sleepMin, B.sleepMin, 'more', 'less', 15))}
         ${line('Day sleep', B && B.daySleep, R.daySleep, dur, B && words(R.daySleep, B.daySleep, 'more', 'less', 15))}
-        ${line('Fell asleep in cot awake', B && B.cotAwake, R.cotAwake, (v) => v == null ? '–' : of(v, v === (B && B.cotAwake) ? B.nights : R.nights), '')}
-        ${line('Bedtime routine', B && B.routine, R.routine, (v) => v == null ? '–' : of(v, v === (B && B.routine) ? B.nights : R.nights), '')}
+        ${line('Fell asleep in cot awake', B && B.cotAwake, R.cotAwake, v => v == null ? '–' : of(v, R.nights), '', v => v == null ? '–' : of(v, B.nights))}
+        ${line('Bedtime routine', B && B.routine, R.routine, v => v == null ? '–' : of(v, R.nights), '', v => v == null ? '–' : of(v, B.nights))}
         </tbody></table>`;
     const last = rows.slice(-28);
     html += barChart('wakings', last, r => r.wakings, v => `${v} waking${v === 1 ? '' : 's'}`, 'Night wakings', 'Each bar is one night. Lighter bars have a day note.');
@@ -993,9 +1087,15 @@
     <section class="set"><h2>Your data</h2><div class="prose"><p>Saved on this phone and on your own Cloudflare Worker. Nothing goes anywhere else.${lastSynced ? ` Last synced ${fmtT(lastSynced)}.` : ''}</p></div>
       <div class="chips" style="margin-top:.6rem"><button class="btn small" type="button" data-act="export-csv">Download sleep diary (CSV)</button><button class="btn small" type="button" data-act="export-json">Download everything (JSON)</button></div></section>
 
-    <section class="set"><h2>This phone</h2><div class="prose"><p>Signed in as ${esc(store.me ? store.me.name : 'unknown')}. Version ${esc(VERSION)}.</p></div>
-      <div style="margin-top:.6rem"><button class="btn small danger" type="button" data-act="signout">${ui.confirm === 'signout' ? 'Tap again to sign out' : 'Sign out of this phone'}</button></div></section>`;
+    <section class="set"><h2>This phone</h2><div class="prose"><p>Signed in as ${esc(store.me ? store.me.name : 'unknown')}. Version ${esc(VERSION)}.</p>
+      <p>Signing out clears the log from this phone. The Home Screen icon keeps your link and signs back in, so delete the icon too. To stop your link working anywhere, ask for it to be turned off.</p></div>
+      <div style="margin-top:.6rem"><button class="btn small danger" type="button" data-act="signout">${ui.confirm === 'signout' ? signoutConfirmText() : 'Sign out of this phone'}</button></div></section>`;
     return html;
+  }
+
+  function signoutConfirmText() {
+    const n = Object.values(store.outbox).reduce((a, o) => a + o.changes.length, 0);
+    return n ? `${n} change${n === 1 ? '' : 's'} not sent yet will be lost. Tap again to sign out anyway` : 'Tap again to sign out';
   }
 
   // ---------- actions ----------
@@ -1006,28 +1106,33 @@
     const open = openSleep();
     if (open) return;
     const rec = create('sleep', { kind, start: now, end: null, by: meId() });
-    ui.panel = { kind: 'asleep', id: rec.id };
+    openPanel({ kind: 'asleep', id: rec.id });
     render(true);
+  }
+  function openPanel(p) {
+    const mode = stateNow(Date.now()).mode;
+    ui.panel = Object.assign(p, { opened: Date.now(), night: mode === 'night' || mode === 'night-awake' });
   }
   function logAwake() {
     const open = openSleep();
     if (!open) return;
     update(open.id, { end: nowMs() });
-    ui.panel = { kind: 'awake', id: open.id };
+    openPanel({ kind: 'awake', id: open.id });
     render(true);
   }
   function upForDay(force) {
     const now = nowMs();
     const s = S();
-    if (!force && now < E.clock(now, s.nightBefore)) { ui.panel = { kind: 'early' }; render(true); return; }
     const night = openSleep();
+    const young = night && night.kind === 'night' && now - night.start < 6 * HOUR;
+    if (!force && (now < E.clock(now, s.nightBefore) || young)) { openPanel({ kind: 'early' }); render(true); return; }
     if (night && night.kind === 'night') {
       const w = openWaking(night);
       if (w) update(w.id, { end: now });
       update(night.id, { end: now });
       ui.panel = null;
       ensureSnapshot({ wake: now, key: E.dayKey(now) });
-      toast(`Day started at ${fmtT(now)}`, 'Undo', () => { update(night.id, { end: null }); });
+      toast(`Day started at ${fmtT(now)}`, 'Undo', () => { update(night.id, { end: null }); if (w) update(w.id, { end: null }); });
     }
     render(true);
   }
@@ -1045,20 +1150,24 @@
       return;
     }
     let t;
+    const now = nowMs();
     if (field === 'start') {
-      const base = r.start != null ? r.start : nowMs();
-      t = onDate(base, value);
-      // a night start typed after midnight belongs to the next day; before noon on a night that started the evening before, likewise
-      if (r.type === 'waking' || (r.type === 'sleep' && r.kind === 'night')) {
-        if (r.end != null && t > r.end) t = onDate(base, value, -1);
-      }
-      if (r.end != null && t >= r.end) { toast('That is after the end time.'); render(true); return; }
+      // A typed time can belong to the day before or after (19:30 for a night tapped at 00:10).
+      // Take the nearest date that is not in the future, comes before the end and gives a
+      // believable length.
+      const base = r.start != null ? r.start : now;
+      const maxLen = r.type === 'waking' ? 4 * HOUR : r.type === 'sleep' ? (r.kind === 'night' ? 16 * HOUR : 6 * HOUR) : Infinity;
+      const past = [-1, 0, 1].map(o => onDate(base, value, o)).filter(c => c <= now + 5 * MIN);
+      const ok = past.filter(c => r.end != null ? c < r.end && r.end - c <= maxLen : r.type === 'feed' || r.type === 'meal' || now - c <= maxLen);
+      if (!ok.length) { toast(past.length && r.end != null ? 'That is after the end time.' : 'That time is in the future.'); render(true); return; }
+      t = ok.sort((a, b) => Math.abs(a - base) - Math.abs(b - base))[0];
     } else {
       t = onDate(r.start, value);
       if (t <= r.start) t = onDate(r.start, value, 1);
+      if (t > now + 5 * MIN) { toast('That time is in the future.'); render(true); return; }
     }
-    if (t > nowMs() + 5 * MIN) { toast('That time is in the future.'); render(true); return; }
     update(id, { [field]: t });
+    if (r.type === 'sleep' && r.kind === 'night' && field === 'end') ensureSnapshot({ wake: t, key: E.dayKey(t) });
   }
 
   function download(name, text, type) {
@@ -1111,7 +1220,7 @@
         break;
       }
       case 'up': upForDay(!!el.dataset.force); break;
-      case 'panel': ui.panel = { kind: el.dataset.kind }; render(true); break;
+      case 'panel': openPanel({ kind: el.dataset.kind }); render(true); break;
       case 'panel-close': ui.panel = null; render(true); break;
       case 'log-feed': case 'log-meal': {
         const at = (ui.panel && ui.panel.at) || nowMs();
@@ -1122,19 +1231,21 @@
         render(true);
         break;
       }
+      // Records with a fixed id (one per day) only ever send the fields this tap changed, so a
+      // phone that has not seen the other's version yet cannot overwrite it.
       case 'tag-toggle': {
         const key = el.dataset.key;
         const rid = 'tag:' + key;
         const rec = store.records[rid];
-        if (!rec) create('tag', { day: key, tags: [v] }, rid);
-        else update(rid, { tags: toggleIn(rec.deleted ? [] : rec.tags, v), deleted: false });
+        const f = 't_' + v;
+        put(Object.assign({}, rec || { id: rid, type: 'tag' }, { day: key, [f]: !(rec && rec[f]) }), ['day', f]);
         break;
       }
       case 'routine-start': {
         const day = currentDay(nowMs());
         if (!day) break;
         const rid = 'routine:' + day.key;
-        if (store.records[rid]) update(rid, { start: nowMs(), deleted: false }); else create('routine', { day: day.key, start: nowMs() }, rid);
+        put(Object.assign({}, store.records[rid] || { id: rid, type: 'routine' }, { day: day.key, start: nowMs() }), ['day', 'start']);
         break;
       }
       case 'routine-step': {
@@ -1142,9 +1253,8 @@
         if (!day) break;
         const rid = 'routine:' + day.key;
         const f = 's' + el.dataset.i;
-        const rec = get(rid);
-        if (!rec) create('routine', { day: day.key, start: nowMs(), [f]: nowMs() }, rid);
-        else update(rid, Object.assign({ [f]: rec[f] ? null : nowMs() }, rec.start ? {} : { start: nowMs() }));
+        const rec = store.records[rid];
+        put(Object.assign({}, rec || { id: rid, type: 'routine' }, { day: day.key, [f]: rec && rec[f] ? null : nowMs() }), ['day', f]);
         break;
       }
       case 'set-field': {
@@ -1176,6 +1286,21 @@
       case 'dismiss': ui.dismissed[el.dataset.key] = true; persistUi(); render(true); break;
       case 'seen': store.seenSeq = store.seq; persist(); render(true); break;
       case 'name-save': { const inp = $('#name-quick'); const n = inp && inp.value.trim(); if (n) setSetting({ babyName: n.slice(0, 40) }); break; }
+      case 'paste-link': {
+        const inp = $('#new-link');
+        const link = parseJoin(inp && inp.value);
+        if (!link) { toast("That isn't an invite link for this app."); break; }
+        const prev = auth;
+        if (!signIn(link)) { toast('That link is for another server, and this phone still has entries to send.'); break; }
+        if (prev && prev.u === link.u && prev.k !== link.k) {
+          const a = load(KEYS.auth, {});
+          a.old = [...(a.old || []), prev.k].slice(-5);
+          saveKey(KEYS.auth, a);
+        }
+        history.replaceState(null, '', location.pathname + location.search + '#join=' + link.token);
+        location.reload();
+        break;
+      }
       case 'set-wake': {
         const now = nowMs();
         const w = $('#wake-at').value;
@@ -1185,10 +1310,16 @@
         const b = $('#bed-at').value;
         let bed = null;
         if (b) { bed = onDate(now, b, Number(b.slice(0, 2)) >= 12 ? -1 : 0); if (bed >= wake) bed = null; }
-        const open = openSleep();
+        let open = openSleep();
+        if (open && open.kind !== 'night' && open.start < wake) {
+          // a nap nobody ended: close it before the night it must have run into
+          update(open.id, { end: Math.min(bed || wake, open.start + S().napMax * MIN) });
+          open = null;
+        }
         if (open && open.kind === 'night') update(open.id, { end: wake });
         else if (bed) create('sleep', { kind: 'night', start: bed, end: wake, partial: true, by: meId() });
         else create('sleep', { kind: 'night', start: wake - MIN, end: wake, partial: true, by: meId() });
+        ui.wakeAt = null; ui.bedAt = null;
         ensureSnapshot({ wake, key: E.dayKey(wake) });
         break;
       }
@@ -1210,7 +1341,7 @@
       case 'export-csv': download(`sleep-diary-${E.dayKey(nowMs())}.csv`, csvDiary(), 'text/csv'); break;
       case 'export-json': download(`our-day-${E.dayKey(nowMs())}.json`, JSON.stringify(Object.values(store.records), null, 1), 'application/json'); break;
       case 'signout': {
-        if (ui.confirm !== 'signout') { ui.confirm = 'signout'; render(true); break; }
+        if (ui.confirm !== 'signout') { ui.confirm = 'signout'; if (Object.keys(store.outbox).length) sync(); render(true); break; }
         localStorage.removeItem(KEYS.auth);
         localStorage.removeItem(KEYS.store);
         auth = null;
@@ -1225,25 +1356,46 @@
   document.addEventListener('keydown', e => {
     if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('rect.hit')) { e.preventDefault(); e.target.dispatchEvent(new MouseEvent('click', { bubbles: true })); }
     if (e.key === 'Enter' && e.target.id === 'name-quick') { const n = e.target.value.trim(); if (n) setSetting({ babyName: n.slice(0, 40) }); }
+    if (e.key === 'Enter' && e.target.type === 'time') e.target.blur();
+  });
+
+  // Time inputs are saved when they lose focus, not on change: iPhone's picker sends a change
+  // every time one wheel stops, long before the time is finished.
+  function commitTime(el) {
+    if (el.dataset.time) setTime(el.dataset.id, el.dataset.time, el.value);
+    else if (el.dataset.set) saveSetting(el);
+    else if (el.dataset.actChange === 'panel-time') setPanelTime(el.value);
+    el.defaultValue = el.value;
+  }
+  function setPanelTime(value) {
+    if (!ui.panel || !value) return;
+    const t = onDate(nowMs(), value);
+    ui.panel.at = t > nowMs() + 5 * MIN ? onDate(nowMs(), value, -1) : t;
+  }
+  function saveSetting(el) {
+    const k = el.dataset.set;
+    const s = S();
+    let val;
+    if (el.type === 'time') { if (!/^\d\d:\d\d$/.test(el.value)) { render(true); return; } val = el.value; }
+    else {
+      const n = Math.round(Number(el.value));
+      if (!Number.isFinite(n) || n < 0 || n > 720) { toast('Use a number of minutes from 0 to 720.'); render(true); return; }
+      if (el.dataset.i != null) { val = s[k].slice(); val[Number(el.dataset.i)] = n; } else val = n;
+    }
+    setSetting({ [k]: val });
+  }
+  document.addEventListener('input', e => {
+    if (e.target.id === 'wake-at') ui.wakeAt = e.target.value;
+    if (e.target.id === 'bed-at') ui.bedAt = e.target.value;
   });
 
   document.addEventListener('change', e => {
     const el = e.target;
-    if (el.dataset.time) { setTime(el.dataset.id, el.dataset.time, el.value); el.blur(); render(true); return; }
+    if (el.id === 'wake-at') { ui.wakeAt = el.value; return; }
+    if (el.id === 'bed-at') { ui.bedAt = el.value; return; }
+    if (el.type === 'time') return; // saved on focusout
     if (el.dataset.text) { update(el.dataset.id, { [el.dataset.text]: el.value.trim().slice(0, 300) }); return; }
-    if (el.dataset.set) {
-      const k = el.dataset.set;
-      const s = S();
-      let val;
-      if (el.type === 'time') { if (!/^\d\d:\d\d$/.test(el.value)) { render(true); return; } val = el.value; }
-      else {
-        const n = Math.round(Number(el.value));
-        if (!Number.isFinite(n) || n < 0 || n > 720) { toast('Use a number of minutes from 0 to 720.'); render(true); return; }
-        if (el.dataset.i != null) { val = s[k].slice(); val[Number(el.dataset.i)] = n; } else val = n;
-      }
-      setSetting({ [k]: val });
-      return;
-    }
+    if (el.dataset.set) { saveSetting(el); return; }
     if (el.dataset.step != null) {
       const a = routineSteps().slice();
       const txt = el.value.trim().slice(0, 80);
@@ -1252,18 +1404,10 @@
       return;
     }
     switch (el.dataset.actChange) {
-      case 'panel-time': {
-        if (ui.panel && el.value) {
-          const t = onDate(nowMs(), el.value);
-          ui.panel.at = t > nowMs() + 5 * MIN ? onDate(nowMs(), el.value, -1) : t;
-        }
-        break;
-      }
       case 'tag-note': {
         const key = el.dataset.key;
         const rid = 'tag:' + key;
-        if (!store.records[rid]) create('tag', { day: key, tags: [], note: el.value.trim().slice(0, 500) }, rid);
-        else update(rid, { note: el.value.trim().slice(0, 500), deleted: false });
+        put(Object.assign({}, store.records[rid] || { id: rid, type: 'tag' }, { day: key, note: el.value.trim().slice(0, 500) }), ['day', 'note']);
         break;
       }
       case 'baby-name': setSetting({ babyName: el.value.trim().slice(0, 40) }); break;
@@ -1278,14 +1422,18 @@
           if (p) p.name = r.parent.name;
           persist();
           toast('Name saved');
-          render(true);
+          render();
         }).catch(() => toast('Could not save your name. Try again when online.'));
         break;
       }
       default: break;
     }
   });
-  document.addEventListener('focusout', () => { setTimeout(() => { if (pending && !busy()) render(); }, 0); });
+  document.addEventListener('focusout', e => {
+    const el = e.target;
+    if (el && el.tagName === 'INPUT' && el.type === 'time' && el.value !== el.defaultValue && el.isConnected) commitTime(el);
+    setTimeout(() => { if (pending && !busy()) render(); }, 0);
+  });
 
   // ---------- toast ----------
   let toastTimer = null;
@@ -1301,8 +1449,11 @@
 
   // ---------- lifecycle ----------
   let visibleSince = document.visibilityState === 'visible' ? Date.now() : 0;
+  let hiddenAt = 0;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      if (hiddenAt && Date.now() - hiddenAt > 2 * MIN) ui.panel = null;
+      hiddenAt = 0;
       visibleSince = Date.now();
       sync();
       render();
@@ -1310,14 +1461,32 @@
     } else {
       if (ui.tab === 'today' && visibleSince && Date.now() - visibleSince > 8000 && syncState === 'ok') { store.seenSeq = store.seq; persist(); }
       visibleSince = 0;
+      hiddenAt = Date.now();
     }
   });
   window.addEventListener('online', () => sync());
   window.addEventListener('hashchange', () => {
     const j = readJoin();
-    if (j && (!auth || j.u !== auth.u || j.k !== auth.k)) location.reload();
+    if (j && (!auth || j.u !== auth.u || (j.k !== auth.k && !(auth.old || []).includes(j.k)))) location.reload();
   });
-  window.addEventListener('storage', e => { if (e.key === KEYS.store && e.newValue) { try { Object.assign(store, JSON.parse(e.newValue)); render(); } catch {} } });
+  // Another tab of the app saved: take its records and queue, keeping changes this tab has not sent.
+  window.addEventListener('storage', e => {
+    if (e.key !== KEYS.store || !e.newValue) return;
+    let other;
+    try { other = JSON.parse(e.newValue); } catch { return; }
+    for (const id of Object.keys(other.records || {})) {
+      const pend = pendingFields(id);
+      store.records[id] = pend.length ? overlay(other.records[id], store.records[id] || {}, pend) : other.records[id];
+    }
+    for (const id of Object.keys(other.outbox || {})) {
+      const o = store.outbox[id] || (store.outbox[id] = { changes: [] });
+      for (const c of other.outbox[id].changes || []) if (!o.changes.some(x => x.cid === c.cid)) o.changes.push(c);
+    }
+    store.seq = Math.max(store.seq || 0, other.seq || 0);
+    store.seenSeq = Math.max(store.seenSeq || 0, other.seenSeq || 0);
+    if ((other.meAt || 0) > (store.meAt || 0)) { store.me = other.me; store.parents = other.parents || []; store.meAt = other.meAt; }
+    render();
+  });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => render());
   setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 15000);
   setInterval(() => { if (document.visibilityState === 'visible') render(); }, 20000);

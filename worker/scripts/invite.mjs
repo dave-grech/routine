@@ -25,10 +25,13 @@ const headers = { authorization: `Bearer ${adminKey()}`, 'content-type': 'applic
 
 if (name === '--list') {
   const r = await fetch(base + '/admin/parents', { headers });
+  if (!r.ok) { console.error('failed: ' + r.status); process.exit(1); }
   console.log(JSON.stringify(await r.json(), null, 2));
 } else if (name === '--revoke') {
+  if (!third) { console.error('usage: npm run invite -- <worker url> --revoke <parent id>   (ids from --list)'); process.exit(1); }
   const r = await fetch(base + '/admin/parents/' + encodeURIComponent(third), { method: 'DELETE', headers });
-  console.error(r.ok ? 'revoked ' + third : 'failed: ' + r.status);
+  if (!r.ok) { console.error('failed: ' + r.status + ' ' + await r.text()); process.exit(1); }
+  console.error('revoked ' + third);
 } else {
   const r = await fetch(base + '/admin/parents', { method: 'POST', headers, body: JSON.stringify({ name }) });
   if (!r.ok) { console.error('failed: ' + r.status + ' ' + await r.text()); process.exit(1); }

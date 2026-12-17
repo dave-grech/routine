@@ -108,7 +108,7 @@ try {
     assert.equal(rec.updatedBy, b.id);
   });
 
-  await test('a current base replaces the record (and can delete fields)', async () => {
+  await test('a listed field missing from data is deleted, others kept', async () => {
     const pull = await call('GET', '/sync?since=0', { key: a.key });
     const rec = pull.data.records.find(x => x.id === 'nap1');
     const r = await call('POST', '/sync', { key: a.key, body: { changes: [{ id: 'nap1', base: rec.seq, fields: ['fell'], data: { id: 'nap1', type: 'sleep', kind: 'nap', start: 1000, end: 5000 } }] } });
@@ -120,7 +120,7 @@ try {
 
   await test('stale base deleting a field removes only that field', async () => {
     const cur = (await call('GET', '/sync?since=0', { key: a.key })).data.records.find(x => x.id === 'nap1');
-    await call('POST', '/sync', { key: a.key, body: { changes: [{ id: 'nap1', base: cur.seq, fields: ['note'], data: { ...cur, note: 'hi', fell: 'cot' } }] } });
+    await call('POST', '/sync', { key: a.key, body: { changes: [{ id: 'nap1', base: cur.seq, fields: ['note', 'fell'], data: { ...cur, note: 'hi', fell: 'cot' } }] } });
     const r = await call('POST', '/sync', { key: b.key, body: { changes: [{ id: 'nap1', base: cur.seq, fields: ['note'], data: { id: 'nap1', type: 'sleep' } }] } });
     assert.equal(r.status, 200);
     const now = (await call('GET', '/sync?since=0', { key: a.key })).data.records.find(x => x.id === 'nap1');
@@ -149,8 +149,32 @@ try {
     const none = await call('GET', '/sync?since=' + top, { key: a.key });
     assert.equal(none.data.records.length, 0);
     assert.equal(none.data.seq, top);
+    // a phone ahead of the server (the server was reset) is told so and gets everything again
     const future = await call('GET', '/sync?since=' + (top + 50), { key: a.key });
-    assert.equal(future.data.seq, top + 50);
+    assert.equal(future.data.reset, true);
+    assert.equal(future.data.seq, top);
+    assert.ok(future.data.records.some(r => r.id === 'nap1'));
+  });
+
+  await test('a change sent twice (lost reply) is acknowledged, not applied again', async () => {
+    const data = { id: 'nap2', type: 'sleep', kind: 'nap', start: 7000, end: null };
+    const first = await call('POST', '/sync', { key: a.key, body: { changes: [{ id: 'nap2', cid: 'c-1', fields: Object.keys(data), data }] } });
+    await call('POST', '/sync', { key: b.key, body: { changes: [{ id: 'nap2', cid: 'c-2', fields: ['end', 'fell'], data: { id: 'nap2', type: 'sleep', end: 9000, fell: 'cot' } }] } });
+    const again = await call('POST', '/sync', { key: a.key, body: { changes: [{ id: 'nap2', cid: 'c-1', fields: Object.keys(data), data }] } });
+    assert.equal(again.data.applied[0].again, true);
+    assert.equal(again.data.applied[0].cid, 'c-1');
+    assert.ok(again.data.applied[0].seq > first.data.applied[0].seq);
+    const rec = (await call('GET', '/sync?since=0', { key: a.key })).data.records.find(x => x.id === 'nap2');
+    assert.equal(rec.end, 9000, "B's end is not undone");
+    assert.equal(rec.fell, 'cot');
+  });
+
+  await test('fields a change does not list are never overwritten', async () => {
+    await call('POST', '/sync', { key: a.key, body: { changes: [{ id: 'tag:2026-12-17', cid: 't1', fields: ['day', 't_sick'], data: { type: 'tag', day: '2026-12-17', t_sick: true } }] } });
+    await call('POST', '/sync', { key: b.key, body: { changes: [{ id: 'tag:2026-12-17', cid: 't2', fields: ['day', 'note'], data: { type: 'tag', day: '2026-12-17', note: 'grumpy', t_sick: false } }] } });
+    const rec = (await call('GET', '/sync?since=0', { key: a.key })).data.records.find(x => x.id === 'tag:2026-12-17');
+    assert.equal(rec.t_sick, true);
+    assert.equal(rec.note, 'grumpy');
   });
 
   await test('paging with more', async () => {
@@ -187,10 +211,25 @@ try {
     assert.ok(!me.data.parents.some(p => p.name === 'Temp'));
   });
 
+  await test('revoking an unknown id is a 404', async () => {
+    assert.equal((await call('DELETE', '/admin/parents/p_nope', { key: ADMIN })).status, 404);
+  });
+
   await test('bad json is a 400, unknown path a 404', async () => {
     const r = await fetch(BASE + '/sync', { method: 'POST', headers: { authorization: `Bearer ${a.key}`, 'content-type': 'application/json' }, body: '{nope' });
     assert.equal(r.status, 400);
     assert.equal((await call('GET', '/nope', { key: a.key })).status, 404);
+  });
+
+  await test('writes stop once the log passes the size limit', async () => {
+    const pad = 'x'.repeat(15000);
+    let status = 200;
+    for (let i = 0; i < 20 && status === 200; i++) {
+      const changes = Array.from({ length: 30 }, (_, j) => ({ id: `big${i}-${j}`, cid: `b${i}-${j}`, fields: ['text'], data: { type: 'note', text: pad } }));
+      status = (await call('POST', '/sync', { key: a.key, body: { changes } })).status;
+    }
+    assert.equal(status, 507);
+    assert.equal((await call('GET', '/sync?since=0', { key: b.key })).status, 200, 'reading still works');
   });
 
   console.log(`worker: ${passed} tests passed`);

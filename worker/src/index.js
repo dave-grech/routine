@@ -3,11 +3,12 @@
 //
 // GET  /me                       -> { parent, parents }
 // PATCH /me {name}               -> rename yourself
-// GET  /sync?since=SEQ           -> { seq, records, more }
-// POST /sync {changes:[...]}     -> { seq, applied:[{id, seq}] }
-//   change = { id, base, fields, data }: base is the seq this phone last saw for the record,
-//   fields the keys it changed. If someone else wrote the record after base, only those
-//   fields are applied on top of their version; otherwise the record is replaced.
+// GET  /sync?since=SEQ           -> { seq, records, more }   (reset: true if SEQ is ahead of the server)
+// POST /sync {changes:[...]}     -> { seq, applied:[{id, cid, seq}], rejected:[{id, cid, error}] }
+//   change = { id, cid, fields, data }: fields are the keys this change sets (a listed key missing
+//   from data is deleted); every other key keeps the server's value, so two parents editing
+//   different fields of one entry never undo each other. cid identifies the change: a change the
+//   server already applied (its reply was lost) is acknowledged again, not applied twice.
 // POST   /admin/parents {name}   -> { id, name, key }   (Bearer ADMIN_KEY)
 // GET    /admin/parents          -> { parents }
 // DELETE /admin/parents/:id      -> revoke
@@ -20,6 +21,8 @@ const MAX_BODY = 512 * 1024;
 const MAX_RECORD = 16 * 1024;
 const MAX_CHANGES = 500;
 const PAGE = 1000;
+const MAX_TOTAL = 6 * 1024 * 1024; // a family's log is years below this; phones keep it all in localStorage
+const KEEP_CIDS = 32;
 
 function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
@@ -100,7 +103,7 @@ export class Family extends DurableObject {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, seq INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, seq INTEGER NOT NULL, data TEXT NOT NULL, cids TEXT NOT NULL DEFAULT '[]');
       CREATE INDEX IF NOT EXISTS records_seq ON records(seq);
       CREATE TABLE IF NOT EXISTS parents (id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
@@ -159,8 +162,10 @@ export class Family extends DurableObject {
     if (path === '/admin/parents' && method === 'GET') return json({ parents: this.parents() });
     const del = /^\/admin\/parents\/([\w-]+)$/.exec(path);
     if (del && method === 'DELETE') {
+      const hit = this.sql.exec(`SELECT id FROM parents WHERE id = ?`, del[1]).toArray();
+      if (!hit.length) throw new HttpError(404, 'no such parent');
       this.sql.exec(`UPDATE parents SET revoked = 1 WHERE id = ?`, del[1]);
-      return json({ ok: true });
+      return json({ ok: true, id: del[1] });
     }
     if (path.startsWith('/admin/')) throw new HttpError(404, 'not found');
 
@@ -178,13 +183,17 @@ export class Family extends DurableObject {
     }
 
     if (path === '/sync' && method === 'GET') {
-      const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
+      let since = Math.max(0, Number(url.searchParams.get('since')) || 0);
+      const current = this.currentSeq();
+      // A phone ahead of the server means the server's log was reset: start that phone again from 0.
+      const reset = since > current;
+      if (reset) since = 0;
       const rows = this.sql.exec(`SELECT seq, data FROM records WHERE seq > ? ORDER BY seq LIMIT ?`, since, PAGE + 1).toArray();
       const more = rows.length > PAGE;
       const page = rows.slice(0, PAGE);
       const records = page.map(r => Object.assign(JSON.parse(r.data), { seq: r.seq }));
-      const seq = more ? page[page.length - 1].seq : Math.max(since, this.currentSeq());
-      return json({ seq, records, more });
+      const seq = more ? page[page.length - 1].seq : current;
+      return json(reset ? { seq, records, more, reset } : { seq, records, more });
     }
 
     if (path === '/sync' && method === 'POST') {
@@ -192,6 +201,8 @@ export class Family extends DurableObject {
       const changes = Array.isArray(body.changes) ? body.changes : null;
       if (!changes) throw new HttpError(400, 'changes required');
       if (changes.length > MAX_CHANGES) throw new HttpError(413, 'too many changes');
+      const total = this.sql.exec(`SELECT COALESCE(SUM(LENGTH(data)), 0) AS b FROM records`).one().b;
+      if (total > MAX_TOTAL) throw new HttpError(507, 'storage full');
       const now = Date.now();
       const applied = [];
       const rejected = [];
@@ -199,39 +210,33 @@ export class Family extends DurableObject {
       const valid = [];
       for (const c of changes) {
         const problem = this.check(c);
-        if (problem) rejected.push({ id: c && c.id, error: problem });
+        if (problem) rejected.push({ id: c && c.id, cid: c && c.cid, error: problem });
         else valid.push(c);
       }
       this.ctx.storage.transactionSync(() => {
         for (const c of valid) {
           const incoming = {};
           for (const [k, v] of Object.entries(c.data)) if (!SERVER_FIELDS.has(k)) incoming[k] = v;
-          const found = this.sql.exec(`SELECT seq, data FROM records WHERE id = ?`, c.id).toArray();
-          let record;
-          if (!found.length) {
-            record = Object.assign(incoming, { createdBy: me.id, createdAt: now });
-          } else {
-            const prev = JSON.parse(found[0].data);
-            const base = Number(c.base) || 0;
-            if (base >= found[0].seq || !Array.isArray(c.fields)) {
-              record = Object.assign(incoming, { createdBy: prev.createdBy, createdAt: prev.createdAt });
-            } else {
-              record = prev;
-              for (const f of c.fields) {
-                if (typeof f !== 'string' || SERVER_FIELDS.has(f) || f === 'id' || f === 'type') continue;
-                if (Object.prototype.hasOwnProperty.call(incoming, f)) record[f] = incoming[f];
-                else delete record[f];
-              }
-            }
+          const found = this.sql.exec(`SELECT seq, data, cids FROM records WHERE id = ?`, c.id).toArray();
+          const cids = found.length ? JSON.parse(found[0].cids || '[]') : [];
+          if (c.cid && cids.includes(c.cid)) { applied.push({ id: c.id, cid: c.cid, seq: found[0].seq, again: true }); continue; }
+          const prev = found.length ? JSON.parse(found[0].data) : { createdBy: me.id, createdAt: now };
+          const record = prev;
+          const fields = Array.isArray(c.fields) ? c.fields : Object.keys(incoming);
+          for (const f of fields) {
+            if (typeof f !== 'string' || SERVER_FIELDS.has(f) || f === 'id' || f === 'type') continue;
+            if (Object.prototype.hasOwnProperty.call(incoming, f)) record[f] = incoming[f];
+            else delete record[f];
           }
           record.id = c.id;
-          record.type = found.length ? JSON.parse(found[0].data).type : incoming.type;
+          record.type = found.length ? prev.type : incoming.type;
           record.updatedBy = me.id;
           record.updatedAt = now;
+          if (c.cid) { cids.push(c.cid); if (cids.length > KEEP_CIDS) cids.splice(0, cids.length - KEEP_CIDS); }
           const seq = this.nextSeq();
-          this.sql.exec(`INSERT INTO records (id, seq, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, data = excluded.data`,
-            c.id, seq, JSON.stringify(record));
-          applied.push({ id: c.id, seq });
+          this.sql.exec(`INSERT INTO records (id, seq, data, cids) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, data = excluded.data, cids = excluded.cids`,
+            c.id, seq, JSON.stringify(record), JSON.stringify(cids));
+          applied.push({ id: c.id, cid: c.cid, seq });
         }
       });
       return json({ seq: this.currentSeq(), applied, rejected });
@@ -247,6 +252,7 @@ export class Family extends DurableObject {
     if (!TYPES.has(c.data.type)) return 'bad type';
     if (JSON.stringify(c.data).length > MAX_RECORD) return 'record too large';
     if (c.fields != null && (!Array.isArray(c.fields) || c.fields.length > 64)) return 'bad fields';
+    if (c.cid != null && (typeof c.cid !== 'string' || c.cid.length > 64)) return 'bad cid';
     return null;
   }
 }

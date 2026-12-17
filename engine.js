@@ -39,12 +39,23 @@
     windowHalf: 15,        // suggested times show as a window of +/- this (min)
     showMeals: true,
   });
+  const RESETTLE = 20 * MIN; // back asleep within this of waking: still the same nap
+  const MISTAP = 3 * MIN;    // a finished sleep shorter than this is left out of the plan
 
+  // Saved settings come from either phone through the server, so every value is checked
+  // against the type of its default; anything odd falls back to the default.
+  const HM = /^([01]?\d|2[0-3]):[0-5]\d$/;
+  function minutes(v, d) { const n = Number(v); return Number.isFinite(n) && n >= 0 && n <= 720 ? Math.round(n) : d; }
   function settingsOf(s) {
     const out = Object.assign({}, DEFAULTS);
     if (s && typeof s === 'object') {
       for (const k of Object.keys(DEFAULTS)) {
-        if (s[k] !== undefined && s[k] !== null && s[k] !== '') out[k] = s[k];
+        const v = s[k], d = DEFAULTS[k];
+        if (v === undefined || v === null || v === '') continue;
+        if (Array.isArray(d)) out[k] = d.map((x, i) => minutes(Array.isArray(v) ? v[i] : undefined, x));
+        else if (typeof d === 'string') out[k] = typeof v === 'string' && HM.test(v) ? v : d;
+        else if (typeof d === 'boolean') out[k] = typeof v === 'boolean' ? v : d;
+        else out[k] = minutes(v, d);
       }
     }
     out.napCount = Number(out.napCount) === 1 ? 1 : 2;
@@ -91,15 +102,39 @@
     const half = s.windowHalf * MIN;
     const notes = [];
 
-    const actual = (o.naps || [])
+    const logged = (o.naps || [])
       .filter(x => x && x.start != null && x.start >= wake - 5 * MIN)
       .sort((a, b) => a.start - b.start);
+    // Group logged sleeps into naps. Back asleep within RESETTLE of waking is the same nap;
+    // a sleep of a minute or two is a mis-tap; in one-nap mode a doze under minNap is a catnap
+    // that counts toward day sleep but does not use up the nap.
+    const extras = [];
+    const groups = [];
+    for (const x of logged) {
+      if (x.end != null && x.end - x.start < MISTAP) { extras.push({ id: x.id, start: x.start, end: x.end, kind: 'mistap' }); continue; }
+      const g = groups[groups.length - 1];
+      const gLast = g && g.parts[g.parts.length - 1];
+      if (gLast && gLast.end != null && x.start - gLast.end <= RESETTLE) g.parts.push(x);
+      else groups.push({ parts: [x] });
+    }
+    const actual = [];
+    let catnapMs = 0; // one-nap mode: dozes before the nap push it a little later
+    for (const g of groups) {
+      const running = g.parts[g.parts.length - 1].end == null;
+      const slept = g.parts.reduce((a, x) => a + (x.end == null ? 0 : x.end - x.start), 0);
+      if (!two && !running && slept < s.minNap * MIN && actual.length < n) {
+        for (const x of g.parts) extras.push({ id: x.id, start: x.start, end: x.end, kind: 'catnap' });
+        catnapMs += slept;
+        continue;
+      }
+      actual.push(g);
+    }
 
     const naps = [];
     let prevEnd = wake;
     let prevShort = false;
     let deficit = 0; // minutes a short nap fell under its plan, offered to the next nap
-    let daySleep = 0;
+    let daySleep = catnapMs;
     let stop = false;
 
     for (let i = 0; i < Math.max(n, actual.length); i++) {
@@ -108,21 +143,25 @@
       const plannedLen = Math.min(((lens[i] != null ? lens[i] : s.minNap) + (i > 0 ? deficit : 0)) * MIN, s.napMax * MIN, remaining);
 
       if (a) {
-        const running = a.end == null;
+        const parts = a.parts;
+        const lastPart = parts[parts.length - 1];
+        const running = lastPart.end == null;
+        const before = parts.slice(0, -1).reduce((t, x) => t + (x.end - x.start), 0);
         let end;
         let wakeBy = null;
         if (running) {
-          const cap = Math.min(limit, a.start + s.napMax * MIN, a.start + remaining);
-          wakeBy = cap;
-          end = Math.max(now, Math.min(a.start + plannedLen, cap));
+          const cap = Math.min(limit, lastPart.start + s.napMax * MIN - before, lastPart.start + remaining - before);
+          wakeBy = Math.max(lastPart.start, cap);
+          end = Math.max(now, Math.min(lastPart.start + plannedLen - before, wakeBy));
         } else {
-          end = a.end;
+          end = lastPart.end;
         }
-        const dur = Math.max(0, end - a.start);
+        const dur = Math.max(0, before + end - lastPart.start); // time asleep, breaks left out
         daySleep += dur;
         const short = !running && (dur < s.shortNap * MIN || dur <= plannedLen - s.shortBy * MIN);
         naps.push({
-          i, id: a.id, start: a.start, end, status: running ? 'running' : 'done', actual: true,
+          i, id: parts[0].id, ids: parts.map(x => x.id), parts: parts.map(x => ({ id: x.id, start: x.start, end: x.end })),
+          start: parts[0].start, end, slept: dur, status: running ? 'running' : 'done', actual: true,
           wakeBy, pastWakeBy: running && wakeBy != null && now > wakeBy, short,
         });
         deficit = short ? Math.max(0, Math.round((plannedLen - dur) / MIN)) : 0;
@@ -135,7 +174,7 @@
       if (stop) { naps.push({ i, status: 'skipped', reason: 'late' }); continue; }
 
       const wwi = (ww[i] - (prevShort ? s.shortNapCut : 0)) * MIN;
-      let ideal = prevEnd + wwi;
+      let ideal = prevEnd + wwi + (i === 0 ? catnapMs : 0);
       if (i === 0) ideal = Math.max(ideal, clock(wake, s.nap1Earliest));
 
       if (plannedLen < s.minNap * MIN) {
@@ -146,13 +185,13 @@
 
       let start = Math.max(ideal, now);
       let note = null;
-      if (start + s.minNap * MIN > limit) {
-        // Too late to fit before the latest nap end: start earlier, within limits.
-        const earliest = Math.max(ideal - s.compressMax * MIN, now);
-        const s2 = Math.max(earliest, limit - plannedLen);
+      if (start + plannedLen > limit) {
+        // It would run past the latest nap end: start up to compressMax earlier so it keeps
+        // its length, and only drop it when even a short nap no longer fits.
+        const s2 = Math.max(ideal - s.compressMax * MIN, now, limit - plannedLen);
         if (s2 + s.minNap * MIN <= limit) {
+          if (s2 < start) note = 'earlier';
           start = s2;
-          note = 'earlier';
         } else {
           naps.push({ i, status: 'skipped', reason: 'late' });
           stop = true;
@@ -163,7 +202,7 @@
       const dur = end - start;
       const windowStart = start - half;
       naps.push({
-        i, start, end, status: 'planned', actual: false, ideal, note,
+        i, start, end, slept: dur, status: 'planned', actual: false, ideal, note,
         window: [windowStart, start + half],
         open: now >= windowStart,
         overdue: now > ideal + half,
@@ -187,7 +226,9 @@
     const hi = Math.max(lo, clock(wake, s.bedLatest));
     let bed = clamp(raw, lo, hi);
     let reason = raw < lo ? 'early-limit' : raw > hi ? 'late-limit' : 'window';
-    const shift = daySleep < s.lowSleep[1] * MIN ? s.lowShift[1] : daySleep < s.lowSleep[0] * MIN ? s.lowShift[0] : 0;
+    // The two "day sleep under X" rules, smallest threshold first, whichever order they were typed in.
+    const rule = [0, 1].map(k => [s.lowSleep[k], s.lowShift[k]]).sort((x, y) => x[0] - y[0]).find(r => daySleep < r[0] * MIN);
+    const shift = rule ? rule[1] : 0;
     if (shift) {
       const shifted = Math.max(lo, usual - shift * MIN);
       if (shifted < bed) { bed = shifted; reason = 'low-day-sleep'; }
@@ -195,7 +236,7 @@
     const lastWindow = bed - lastEnd;
     if (last && lastWindow > (ww[n] + 60) * MIN) {
       const catnapBy = Math.min(clock(wake, '16:30'), bed - 3 * HOUR);
-      notes.push({ kind: 'long-afternoon', catnapBy });
+      if (now < catnapBy - s.minNap * MIN && daySleep < s.daySleepMax * MIN) notes.push({ kind: 'long-afternoon', catnapBy });
     }
     if (naps.some(x => x.status === 'skipped' && x.reason === 'late')) notes.push({ kind: 'nap-skipped' });
 
@@ -204,8 +245,8 @@
 
     return {
       wake, provisional, naps, daySleep,
-      bed: { at: bed, raw, reason, shift, routineAt, window: [bed - half, bed + half] },
-      lastWindow, items, notes,
+      bed: { at: bed, raw, reason, shift, routineAt, window: [Math.max(lo, bed - half), Math.min(hi, bed + half)] },
+      lastWindow, items, notes, extras,
     };
   }
 
@@ -219,6 +260,7 @@
     const n1 = naps[0];
     const n2 = naps[1];
     let lunch;
+    let snackAt = null, snackNote = null, lateSnack = false;
     if (two || !n1) {
       if (n1) at(n1.end, 'feed', 'Milk feed', 'After the nap');
       const after = n1 ? n1.end : breakfast + 3 * HOUR;
@@ -226,19 +268,31 @@
       if (n2) lunch = Math.min(lunch, n2.start - 60 * MIN);
       lunch = Math.max(lunch, after + 15 * MIN);
       at(lunch, 'meal', 'Lunch');
-      if (n2) at(n2.end, 'meal', 'Snack', 'With a milk feed, after the nap');
-      else if (n1) at(Math.max(lunch + 150 * MIN, clock(wake, '15:00')), 'meal', 'Snack');
+      if (n2) { snackAt = n2.end; snackNote = 'With a milk feed, after the nap'; }
+      else if (n1) lateSnack = true;
+    } else if (breakfast + 150 * MIN > n1.start - 30 * MIN) {
+      // One early nap: lunch after it.
+      at(n1.end, 'feed', 'Milk feed', 'After the nap');
+      lunch = n1.end + 30 * MIN;
+      at(lunch, 'meal', 'Lunch');
+      lateSnack = true;
     } else {
       // One nap around midday: snack mid-morning, lunch before the nap.
       const snack = breakfast + 135 * MIN;
       if (snack < n1.start - 75 * MIN) at(snack, 'meal', 'Snack');
       lunch = Math.max(breakfast + 150 * MIN, n1.start - 45 * MIN);
       at(lunch, 'meal', 'Lunch');
-      at(n1.end, 'meal', 'Snack', 'With a milk feed, after the nap');
+      snackAt = n1.end; snackNote = 'With a milk feed, after the nap';
     }
     const lastEnd = naps.length ? naps[naps.length - 1].end : lunch;
     let dinner = Math.max(bed - 105 * MIN, lastEnd + 60 * MIN);
     dinner = Math.min(dinner, routineAt - 15 * MIN);
+    if (lateSnack) {
+      // Afternoon snack: at least 2 h after lunch and 1.5 h before dinner, or none.
+      const t = Math.min(Math.max(lunch + 120 * MIN, clock(wake, '15:00')), dinner - 90 * MIN);
+      if (t >= lunch + 120 * MIN) snackAt = t;
+    }
+    if (snackAt != null) at(snackAt, 'meal', 'Snack', snackNote);
     at(dinner, 'meal', 'Dinner');
     return items.sort((a, b) => a.at - b.at);
   }
@@ -255,9 +309,11 @@
     for (let k = 0; k < ws.length; k++) {
       const w = ws[k];
       const nextStart = k + 1 < ws.length ? ws[k + 1].start : night.end;
-      const wEnd = Math.min(w.end != null ? w.end : Math.min(w.start + 30 * MIN, nextStart), nextStart, night.end);
-      longest = Math.max(longest, w.start - cursor);
-      awake += Math.max(0, wEnd - w.start);
+      // An open waking counts at most 30 min and ends at the next one; overlapping wakings
+      // (both phones logged the same one) count once.
+      const wEnd = Math.min(w.end != null ? w.end : Math.min(w.start + 30 * MIN, nextStart), night.end);
+      if (w.start > cursor) longest = Math.max(longest, w.start - cursor);
+      awake += Math.max(0, wEnd - Math.max(w.start, cursor));
       cursor = Math.max(cursor, wEnd);
     }
     longest = Math.max(longest, night.end - cursor);

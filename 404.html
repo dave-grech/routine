@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Our day</title>
+<script>
+// A chat app can turn the invite link's '#join=' into '%23join=', which makes it a page that
+// doesn't exist. Put the '#' back and open the app.
+(function () {
+  var p = location.pathname + location.search + location.hash;
+  var i = p.search(/(%23|#)join(=|%3D)/i);
+  if (i < 0 || p.indexOf('/routine/') !== 0) return;
+  var rest;
+  try { rest = decodeURIComponent(p.slice(i)); } catch (e) { return; }
+  location.replace('/routine/' + (rest.charAt(0) === '#' ? rest : '#' + rest));
+})();
+</script>
+<style>body{font:1rem/1.5 system-ui,sans-serif;margin:3rem 1.5rem;color:#2a241d;background:#f8f5ee}a{color:#7a5600}</style>
+</head>
+<body>
+<p>Page not found. <a href="/routine/">Open Our day</a></p>
+</body>
+</html>

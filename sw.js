@@ -1,8 +1,8 @@
 // Network first, so a new version arrives on the next open; the cached copy keeps
 // the app opening (and logging into its local queue) with no connection at 3am.
 // dave-grech.github.io is shared with other apps: only touch caches named our-day-*.
-const CACHE = 'our-day-8ee83bfab5';
-const SHELL = ['./', './index.html', './engine.js?v=fab5f44621', './app.js?v=8ee83b0654', './icon.png'];
+const CACHE = 'our-day-51fe78fab5';
+const SHELL = ['./', './index.html', './engine.js?v=fab5f44621', './app.js?v=51fe784693', './icon.png'];
 
 self.addEventListener('install', event => {
   // If any file fails to download the install fails, and the previous version stays in charge.

@@ -38,16 +38,39 @@
   const WORKERS = ['https://routine-sync.cool-sun-2aed.workers.dev'];
   const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
   const allowedWorker = u => WORKERS.includes(u) || (LOCAL && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(u));
-  function parseJoin(text) {
-    const m = /(?:^|[#&?])join=([\w-]+)/.exec(String(text || ''));
-    if (!m) return null;
-    try {
-      const o = JSON.parse(b64urlDecode(m[1]));
-      const u = typeof o.u === 'string' ? o.u.replace(/\/+$/, '') : '';
-      if (typeof o.k === 'string' && o.k && allowedWorker(u)) return { u, k: o.k, token: m[1] };
-    } catch {}
-    return null;
+  // Chat apps change links on the way: '#' becomes %23, the link gets wrapped in a redirect
+  // (fully %-encoded), or broken over lines. Try the text as it is, without line breaks, and
+  // decoded, and say which way it failed.
+  function inspectJoin(text) {
+    const raw = String(text || '').replace(/[\u200B-\u200D\u2060\uFEFF]/g, '');
+    const tries = [];
+    for (let t of [raw, raw.replace(/\s+/g, '')]) {
+      for (let i = 0; i < 3; i++) {
+        tries.push(t);
+        let d;
+        try { d = decodeURIComponent(t); } catch { break; }
+        if (d === t) break;
+        t = d;
+      }
+    }
+    let seen = false, other = false;
+    for (const t of tries) {
+      const re = /join=([\w-]+)/g;
+      let m;
+      while ((m = re.exec(t))) {
+        seen = true;
+        try {
+          const o = JSON.parse(b64urlDecode(m[1]));
+          const u = typeof o.u === 'string' ? o.u.replace(/\/+$/, '') : '';
+          if (typeof o.k !== 'string' || !o.k) continue;
+          if (allowedWorker(u)) return { link: { u, k: o.k, token: m[1] } };
+          other = true;
+        } catch {}
+      }
+    }
+    return { why: other ? 'other' : seen ? 'damaged' : 'none' };
   }
+  const parseJoin = text => inspectJoin(text).link || null;
   const readJoin = () => parseJoin(location.hash);
 
   // Save a login. Same server, new key: keep the log and anything not sent yet, but forget who
@@ -1288,8 +1311,15 @@
       case 'name-save': { const inp = $('#name-quick'); const n = inp && inp.value.trim(); if (n) setSetting({ babyName: n.slice(0, 40) }); break; }
       case 'paste-link': {
         const inp = $('#new-link');
-        const link = parseJoin(inp && inp.value);
-        if (!link) { toast("That isn't an invite link for this app."); break; }
+        const got = inspectJoin(inp && inp.value);
+        const link = got.link;
+        if (!link) {
+          toast({
+            damaged: 'That link looks cut short or changed. Copy the whole link again.',
+            other: 'That link is for a different server.',
+          }[got.why] || "That isn't an invite link for this app. Copy the whole link, from https to the end.");
+          break;
+        }
         const prev = auth;
         if (!signIn(link)) { toast('That link is for another server, and this phone still has entries to send.'); break; }
         if (prev && prev.u === link.u && prev.k !== link.k) {
